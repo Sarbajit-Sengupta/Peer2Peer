@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createLogger, createRelayCrypto, makeConfig, MemoryStore, Relay } from "@peer2peer/relay";
 import { main } from "@peer2peer/cli";
 
@@ -26,6 +27,23 @@ export function tmp(prefix: string): string {
 }
 export function cleanupTmp(): void {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+}
+
+/** Writes a person token into `home` (as the CLI makes one) and returns it. Pre-seeded on purpose: it stands in for the person's terminal "yes" (tests have no terminal); a fresh install's own creation is tested apart (mods/claude/peer2peer/integration/first-run.e2e.ts, the bridge's personTokenOf, the CLI's personToken). */
+export function personTokenFor(home: string): string {
+  const t = randomBytes(32).toString("base64url");
+  mkdirSync(join(home, "cli"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, "cli", "person.key"), t, { mode: 0o600 });
+  return t;
+}
+
+/** The person token in `home` now: the CLI replaces person.key when an identity is created or restored there, so it is read again on every use. */
+export function currentPersonToken(home: string): string {
+  try {
+    return readFileSync(join(home, "cli", "person.key"), "utf8").trim();
+  } catch {
+    return "";
+  }
 }
 
 export interface TestRelay {
@@ -63,9 +81,15 @@ export interface FakeIx {
   dir: string;
   set(name: string, content: unknown): void;
   calls(): { argv: string[]; stdin: string; cwd: string }[];
-  written(): { argv: string[]; text: string }[];
+  written(): { argv: string[]; text: string; endpoint: string }[];
+  sessions(): { argv: string[]; endpoint: string }[];
   env(): Record<string, string>;
 }
+
+/** `ix --help` of an OSS Ix after ix-infrastructure/Ix#916 without Ix Pro: the "Memory:" section (ix-cli help-text.ts). */
+export const OSS_HELP = "Usage: ix [options] [command]\n\nSystem:\n  status                Check status\n\nMemory:\n  note [text]           Record a note (ls, show, supersede, retract)\n  session [actor]       List and manage sessions\n\nUse \"ix <command> --help\" for details.\n";
+/** `ix --help` with Ix Pro loaded: its own section, no "Memory:" (its note and session go to the cloud org). */
+export const PRO_HELP = "Usage: ix [options] [command]\n\nSystem:\n  status                Check status\n\nPro:\n  note                Create or manage notes\n  session             Manage sessions\n\nUse \"ix <command> --help\" for details.\n";
 
 export function fakeIx(): FakeIx {
   const bin = tmp("fake-ix-bin-");
@@ -79,8 +103,32 @@ export function fakeIx(): FakeIx {
     set: (name, content) => writeFileSync(join(dir, name), typeof content === "string" ? content : JSON.stringify(content)),
     calls: () => lines("calls.jsonl"),
     written: () => lines("notes-written.jsonl"),
-    env: () => ({ PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_IX_DIR: dir }),
+    sessions: () => lines("sessions-written.jsonl"),
+    env: () => ({ PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_IX_DIR: dir, IX_HOME: dir }),
   };
+}
+
+/**
+ * A loopback port this test process holds, as a local Ix endpoint: the listener check (listener.ts)
+ * passes for it. `observable` is false where the environment hides the socket tables from child
+ * processes (a sandbox): the check then fails closed.
+ */
+export async function ownedEndpoint(): Promise<{ endpoint: string; observable: boolean; close(): Promise<void> }> {
+  const { createServer } = await import("node:net");
+  const { checkLoopbackListener } = await import("../listener.js");
+  // Holds the port only: any connection (the doctor's health probe) is closed at once, so close() never waits.
+  const server = createServer((socket) => socket.destroy());
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const observable = (await checkLoopbackListener(endpoint)).ok;
+  return { endpoint, observable, close: () => new Promise<void>((r) => server.close(() => r())) };
+}
+
+/** Sets `ixEndpoint` in a test user's config.json (keeping what's there). */
+export function setIxEndpoint(home: string, endpoint: string): void {
+  const p = join(home, "config.json");
+  const cur = existsSync(p) ? (JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>) : {};
+  writeFileSync(p, JSON.stringify({ ...cur, ixEndpoint: endpoint }, null, 2));
 }
 
 /** A git checkout with an origin remote and one commit. */
@@ -111,11 +159,19 @@ export class User {
     readonly extraEnv: Record<string, string> = {},
   ) {
     this.home = tmp(`p2p-${name}-`);
+    personTokenFor(this.home);
+  }
+
+  /** The person token (packages/p2p/src/projects.ts): these users act as the person. */
+  get personToken(): string {
+    // The home this user's commands run on (a test may point P2P_HOME at another user's).
+    return currentPersonToken(this.extraEnv.P2P_HOME ?? this.home);
   }
 
   get env(): Record<string, string> {
     return {
       P2P_HOME: this.home,
+      P2P_PERSON_TOKEN: this.personToken,
       P2P_RELAY_TRANSPORT: JSON.stringify(this.transport),
       P2P_DRAIN_QUIET_MS: "250",
       P2P_DRAIN_MAX_MS: "4000",
@@ -129,7 +185,34 @@ export class User {
   /** Questions asked through the (simulated) terminal, for tests that answer prompts. */
   readonly asked: string[] = [];
 
+  /**
+   * Project boundaries (packages/p2p/src/projects.ts): a session is private until the person shares
+   * its project, and these tests run commands in several folders (a repository, the process's own).
+   * With this on (the default), sharing a session with `session roster <sid> --add|--circle` also
+   * shares, as the person would with `p2p project share --add`, every folder this user runs p2p in.
+   */
+  autoShareProject = true;
+  private shareTargets: string[] = [];
+  private sharedDirs = new Set<string>();
+  private usedDirs = new Set<string>();
+
   async run(args: string[], opts: { stdin?: string; json?: boolean; cwd?: string; answer?: string } = {}): Promise<RunResult> {
+    if (this.autoShareProject && args[0] !== "project") {
+      const dir = opts.cwd ?? process.cwd();
+      this.usedDirs.add(dir);
+      if (args[0] === "session" && args[1] === "roster") {
+        for (let i = 2; i < args.length; i++) {
+          if (args[i] === "--add" && args[i + 1]) this.shareTargets.push("--person", args[++i]);
+          else if (args[i] === "--circle" && args[i + 1]) this.shareTargets.push(args[++i]);
+        }
+        this.sharedDirs.clear();
+      }
+      for (const d of this.shareTargets.length > 0 ? this.usedDirs : []) {
+        if (this.sharedDirs.has(d)) continue;
+        this.sharedDirs.add(d);
+        await this.run(["project", "share", "--add", ...this.shareTargets], { cwd: d });
+      }
+    }
     const lines = { out: [] as string[], err: [] as string[] };
     const argv = opts.json === false ? args : [...args, "--json"];
     const before = process.cwd();

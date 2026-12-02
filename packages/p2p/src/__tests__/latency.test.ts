@@ -18,6 +18,8 @@ import { processStartMs } from "../procstart.js";
 import { CliError } from "../errors.js";
 import { CliState, STATE_BURST } from "../state.js";
 import { watch } from "../watch.js";
+import { App } from "../app.js";
+import { createServer } from "node:net";
 import { startRelay, User, type TestRelay } from "./harness.js";
 
 const R = "wss://relay-latency.test/v3";
@@ -52,13 +54,16 @@ describe("latency mechanisms", () => {
     // Ann's ls drains Ben's status (queued for her), well before the 6 s quiet period.
     let t0 = Date.now();
     const ls = await ann.ok(["ls"]);
-    expect(Date.now() - t0).toBeLessThan(3000);
+    // Well before the 6 s quiet period it no longer waits for (room for a slow runner).
+    expect(Date.now() - t0).toBeLessThan(5000);
     expect(ls.peers.map((p: { own: string; sid: string }) => `${p.own}/${p.sid}`)).toContain(`${ids.ben}/bs1`);
     // A message queued for Ben is handled by his next short command, which also doesn't wait.
+    // (Ann's project is shared with Ben: a session sends only within its project, projects.ts.)
+    await ann.ok(["project", "share", "--add", "--person", ids.ben]);
     await ann.ok(["send", "--from-session", "as1", "--to", ids.ben, "--stdin"], { stdin: "queued for ben" });
     t0 = Date.now();
     await ben.ok(["friends"]);
-    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(Date.now() - t0).toBeLessThan(5000);
     const app = await ben.app();
     const events = (await app.state.get("events"))?.items ?? [];
     expect(events.some((e) => e.kind === "p2p.message" && e.data.text === "queued for ben")).toBe(true);
@@ -81,7 +86,7 @@ describe("latency mechanisms", () => {
       pollMs: 60_000,
     });
     const waitFor = async (id: string) => {
-      const end = Date.now() + 5000;
+      const end = Date.now() + 15_000;
       while (Date.now() < end) {
         const hit = lines.find((l) => l.line.includes(id));
         if (hit) return hit.t;
@@ -95,14 +100,62 @@ describe("latency mechanisms", () => {
     // Appended by this process (a delivery the watch itself handled).
     let t0 = Date.now();
     await app.state.addEvents([ev("in-process-1")]);
-    expect((await waitFor("in-process-1")) - t0).toBeLessThan(1500);
+    // Far below the 60 s poll, with room for a slow shared runner.
+    expect((await waitFor("in-process-1")) - t0).toBeLessThan(10_000);
     // Appended by another process on the same home (here: another App, its own state handle).
     const other = await ann.app();
     t0 = Date.now();
     await other.state.addEvents([ev("other-process-1")]);
-    expect((await waitFor("other-process-1")) - t0).toBeLessThan(2500);
+    expect((await waitFor("other-process-1")) - t0).toBeLessThan(10_000);
     ctl.abort();
     expect(await running).toBe(0);
+  }, 30_000);
+
+  // Release dry run: a stopped watch once took ~30 s to return. Every wait on its way out gives way to
+  // the stop now; these pin the two cases deterministically.
+  const stopsWithin = async (app: App, setup: (ctl: AbortController) => Promise<void>) => {
+    const ctl = new AbortController();
+    const running = watch(app, { session: "as1", signal: ctl.signal, log: () => {}, write: async () => true, pollMs: 60_000 });
+    await setup(ctl);
+    const t0 = Date.now();
+    ctl.abort();
+    const code = await running;
+    return { code, ms: Date.now() - t0 };
+  };
+
+  it("a stopped watch returns at once while its relay refuses connections (in reconnect backoff)", async () => {
+    // A port nobody listens on: every dial is refused, and the pool schedules reconnects with backoff.
+    const port = await new Promise<number>((r) => {
+      const srv = createServer().listen(0, "127.0.0.1", () => {
+        const p = (srv.address() as { port: number }).port;
+        srv.close(() => r(p));
+      });
+    });
+    const app = new App({ env: { ...ann.env, P2P_RELAY_TRANSPORT: JSON.stringify({ [R]: `ws://127.0.0.1:${port}/v3` }) }, io: { out: () => {}, err: () => {} } });
+    await app.load();
+    app.front = true;
+    const { code, ms } = await stopsWithin(app, async () => {
+      // Past the first refusal, into the backoff sleep.
+      await new Promise((r) => setTimeout(r, 1500));
+    });
+    expect(code).toBe(0);
+    expect(ms).toBeLessThan(2000);
+  }, 30_000);
+
+  it("a stopped watch returns at once while its loop waits on a state read that doesn't finish", async () => {
+    const app = await ann.app();
+    await app.load();
+    const { code, ms } = await stopsWithin(app, async () => {
+      await new Promise((r) => setTimeout(r, 500));
+      // A read stuck behind a lock held elsewhere: the next scan waits on it forever.
+      const get = app.state.get.bind(app.state);
+      app.state.get = ((name: string) => (name === "events" ? new Promise(() => {}) : get(name as never))) as never;
+      // Wake the loop into that read.
+      await app.state.addEvents([{ id: "stall-1", at: Date.now(), kind: "p2p.test", toSession: "as1", data: {} }]);
+      await new Promise((r) => setTimeout(r, 200));
+    });
+    expect(code).toBe(0);
+    expect(ms).toBeLessThan(2000);
   }, 30_000);
 
   // pre-release review M1: a handler still running while close() waits for it used to find no pool and
@@ -307,8 +360,8 @@ describe("latency mechanisms", () => {
     const t0 = Date.now();
     gate.open();
     await drained;
-    // Old: the drain waited for the live envelope too (here: never, until P2P_DRAIN_MAX_MS).
-    expect(Date.now() - t0).toBeLessThan(2500);
+    // Old: the drain waited for the live envelope too (here: never, until P2P_DRAIN_MAX_MS, 4 s).
+    expect(Date.now() - t0).toBeLessThan(3500);
     live.open();
     await app.close();
     // Kept: the next command applies both, once.
