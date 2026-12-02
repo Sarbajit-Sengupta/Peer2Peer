@@ -125,8 +125,10 @@ describe('first run and /peers setup', () => {
     await ui.press({ key: 'dismiss-backup' })
     expect(await bandText(ui)).toContain(`Delete ${BACKUP_FILE} now?`)
     await ui.press({ key: 'delete-backup' })
-    await settle(w, () => w.runs.some(r => r.argv[0] === 'node' && r.argv[1] === '-e'))
-    const rm = w.runs.find(r => r.argv[0] === 'node' && r.argv[1] === '-e')
+    // (Not the person-token read, the other `node -e` this mod runs.)
+    const isRm = (r: { argv: readonly string[] }) => r.argv[0] === 'node' && r.argv[1] === '-e' && !String(r.argv.at(-1)).endsWith('person.key')
+    await settle(w, () => w.runs.some(isRm))
+    const rm = w.runs.find(isRm)
     expect(rm?.argv.at(-1)).toBe(BACKUP_FILE)
     expect(await bandText(ui)).not.toContain(BACKUP_FILE)
   })
@@ -690,5 +692,25 @@ describe('invite links and agents', () => {
       expect(r.deny, command).toBeTruthy()
     }
     expect(ran(w, 'join')).toEqual([])
+  })
+})
+
+describe('sandbox notice', () => {
+  test("the CLI's one-time sandbox notice reaches the person as a toast, never the model; the mod writes no settings", async ($, on) => {
+    const w = world(on)
+    w.cli['sandbox notice'] = { body: { notice: "Claude Code's sandbox doesn't keep its commands out of ~/.p2p. In your own terminal (not inside Claude Code), run `p2p sandbox enable`." } }
+    await start($, w)
+    await settle(w, () => w.toasts.some(t => t.includes('p2p sandbox enable')))
+    expect(w.toasts.filter(t => t.startsWith("Peer2Peer: Claude Code's sandbox")).length).toBe(1)
+    expect(w.runs.some(r => r.argv.join(' ').includes('sandbox notice --front=claude'))).toBe(true)
+    // It only ever asks for the notice: never `sandbox enable`.
+    expect(w.runs.some(r => r.argv.includes('enable') && r.argv.includes('sandbox'))).toBe(false)
+  })
+
+  test('no notice from the CLI, no toast', async ($, on) => {
+    const w = world(on)
+    await start($, w)
+    await settle(w, () => w.runs.some(r => r.argv.join(' ').includes('sandbox notice')))
+    expect(w.toasts.some(t => t.includes('sandbox'))).toBe(false)
   })
 })

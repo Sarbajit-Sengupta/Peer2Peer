@@ -3,9 +3,10 @@
 // Agent sessions (docs/protocol.md §3.4, §4.2, §4.3, §6): rosters, `status`
 // envelopes, messages, `ls`, and `watch`.
 //
-//  - A session's roster defaults to `vis: "circle"` for the user's default
-//    circle, and to `private` otherwise (§6). It rides in every status and
-//    message we send into our own session.
+//  - A session's roster follows its project (projects.ts, §6): private until
+//    the person shares the project, and never wider than every project the
+//    session has worked in allows. It rides in every status and message we
+//    send into our own session.
 //  - `status` goes to everyone the roster allows (§4.2, computed with the
 //    core's own rule) and to our other devices. A session is live for 150 s
 //    after the `ts` of its last status (§4.3).
@@ -18,7 +19,7 @@
 
 import { sessionEnded } from "./running.js";
 import { enqueue, flushOutbox, OUTBOX_RETRYABLE, OUTBOX_TTL_MS, retryable } from "./outbox.js";
-import { basename } from "node:path";
+import { basename, dirname, resolve as resolvePath } from "node:path";
 import {
   createRosterV3,
   displayStatus,
@@ -51,6 +52,8 @@ import {
   redactSecrets,
   stripAbsolutePaths,
   type AcceptedMessageV3,
+  type ProjectBound,
+  parseBound,
   type ExtensionKind,
   type StatusAgent,
   type StatusAgentState,
@@ -58,12 +61,36 @@ import {
 } from "@peer2peer/core/v3";
 import type { App, Delivery } from "./app.js";
 import { CliError } from "./errors.js";
+import {
+  assertMayReach,
+  bindSession,
+  ceilingAudience,
+  defaultCircleNotice,
+  friendIds,
+  PERSON_SESSION,
+  sessionBinding,
+  agentContext,
+  sessionCeiling,
+  sessionProjectView,
+  sessionDirs,
+  sessionWorkdir,
+  MAX_SESSION_DIRS,
+  SCRATCH_ENV,
+  sessionScratch,
+  overWhys,
+  privateRemedy,
+  shareHint,
+  type Ceiling,
+  type OverWhy,
+  type SessionProjectView,
+} from "./projects.js";
 import { renderExtension, type ExtSendResult } from "./extensions.js";
 import { fromOf, makeEvent, type NewEvent } from "./inbound.js";
 import { receiptsEnabled, statusCapsEnabled } from "./config.js";
-import { CLI_CAPS, protoMinor, supportsIn } from "./features.js";
+import { CAP_PROJECTS, CLI_CAPS, protoMinor, supportsIn } from "./features.js";
 import { asksReceipts, newReceiptId, rememberAsked, rememberWanted } from "./receipts.js";
-import { sessKey, type IdleSub, type PeerStatusRec, type SessionDoc } from "./state.js";
+import { recordSent } from "./history.js";
+import { sessKey, type IdleSub, type LocalSend, type PeerStatusRec, type SessionDoc } from "./state.js";
 import { isStateEnvelope, liveStates, onStateEnvelope, stateKindCaps, stateSummaries, type StateSummary } from "./xstate.js";
 
 /** Session ids: what Claude Code and Codex use (UUIDs and the like). */
@@ -114,9 +141,8 @@ type RosterSpec = Pick<SessionDoc, "vis" | "circle" | "parts" | "auto">;
  * take the new version too; a stale or conflicting one stops here, nothing
  * written.
  */
-async function writeRoster(app: App, sid: string, decide: (have: SessionDoc | undefined) => RosterSpec | undefined): Promise<SessionDoc> {
-  // What this device would sign as the default roster now: an adopted one equal to it still follows the default.
-  const want = await defaultRoster(app);
+async function writeRoster(app: App, sid: string, decide: (have: SessionDoc | undefined) => RosterSpec | undefined, want?: { vis: "circle" | "private"; circle?: string }): Promise<SessionDoc> {
+  // What this device would sign as the default roster now (`want`): an adopted one equal to it still follows the project.
   return app.state.updateAsync("sessions", async (cur = {}) => {
     const have = cur[sid];
     // The trust store may hold a newer version than state (written by an older client, a crash
@@ -173,13 +199,45 @@ export function docFromStored(sid: string, r: { ver: number; jws: string }, did:
   return { sid, ver: r.ver, vis: p.vis, ...(circle ? { circle } : {}), parts, jws: r.jws, auto };
 }
 
-/** §6: the default roster now: the default circle when it is set and joined, else private; and whether that circle is open. */
-async function defaultRoster(app: App): Promise<{ vis: "circle" | "private"; circle?: string; open?: boolean }> {
+/**
+ * What a session's roster may be now (projects.ts): its ceiling, everyone the ceiling lets in,
+ * and the roster a session nobody narrowed by hand gets. A shared project's roster names one
+ * circle (the default circle when the project shares it, else the first) and, as participants,
+ * the people it shares and the friends among the members of its other circles (a roster names
+ * one circle, §3.4: a member of a second circle who isn't a friend can't be reached through it).
+ */
+interface RosterCtx {
+  ceiling: Ceiling;
+  /** Undefined for `none`. */
+  audience?: Set<string>;
+  auto: RosterSpec;
+}
+
+async function rosterCtx(app: App, sid: string): Promise<RosterCtx> {
+  const ceiling = await sessionCeiling(app, sid);
+  const audience = await ceilingAudience(app, ceiling);
+  if (ceiling.kind !== "shared" || !audience) return { ceiling, ...(audience ? { audience } : {}), auto: { vis: "private", parts: [], auto: true } };
   const def = app.self?.defaultCircle;
-  const joined = def ? (await app.store.getCircle(def))?.joinedByMe === true : false;
-  if (!joined || !def) return { vis: "private" };
-  const c = await loadCircle(app.store, def).catch(() => undefined);
-  return { vis: "circle", circle: def, ...(c && circlePolicy(c.chain.head) === "open" ? { open: true } : {}) };
+  const circle = def && ceiling.circles.includes(def) ? def : ceiling.circles[0];
+  const inCircle = new Set<string>();
+  if (circle) for (const m of (await loadCircle(app.store, circle).catch(() => undefined))?.chain.head.members ?? []) inCircle.add(m);
+  const friends = await friendIds(app);
+  const parts = [...audience].filter((u) => !inCircle.has(u) && friends.has(u)).sort();
+  return { ceiling, audience, auto: { vis: circle ? "circle" : "private", ...(circle ? { circle } : {}), parts, auto: true } };
+}
+
+/** A roster cut down to what the ceiling allows (never wider than it was). */
+function clip(spec: RosterSpec, ctx: RosterCtx): RosterSpec {
+  if (ctx.ceiling.kind === "none" || !ctx.audience) return spec;
+  if (ctx.ceiling.kind === "private") return { vis: "private", parts: [], auto: spec.auto };
+  const circle = spec.vis === "circle" && spec.circle && ctx.ceiling.circles.includes(spec.circle) ? spec.circle : undefined;
+  return { vis: circle ? "circle" : "private", ...(circle ? { circle } : {}), parts: spec.parts.filter((u) => ctx.audience!.has(u)), auto: spec.auto };
+}
+
+function sameRoster(a: SessionDoc, b: RosterSpec): boolean {
+  const pa = [...new Set(a.parts)].sort();
+  const pb = [...new Set(b.parts)].sort();
+  return a.vis === b.vis && a.circle === b.circle && pa.length === pb.length && pa.every((x, i) => x === pb[i]) && isAutoRoster(a) === (b.auto ?? false);
 }
 
 /**
@@ -212,43 +270,32 @@ async function noteOpenCircle(app: App, sess: SessionDoc, notes: string[]): Prom
   });
 }
 
+/** Kept for clients that match these notes (older mods); this CLI no longer says them: sessions follow their project. */
 export const CODE_JOIN_NO_FOLLOW =
   "kept as it was: a code you redeemed set your default circle, and a session already running doesn't move into a circle by itself; share it with `p2p session roster <sid> --circle <cid>` (or /peers circle <cid>). New sessions start in it";
 export const OPEN_CIRCLE_NO_FOLLOW =
   "kept private: your default circle is open (anyone its owner admits can see what's shared there), so a session already running doesn't move into it by itself; share it with `p2p session roster <sid> --circle <cid>` (or /peers circle <cid>)";
 
 /**
- * The session's roster, made on first use. A roster nobody set explicitly
- * follows the default circle (§6): one made private because the default
- * circle wasn't set or joined yet (the join still waiting for the owner, the
- * default set later or on another device and synced here) is re-signed for
- * the default circle once it is, and back to private when it is unset or
- * left. Without this, such a session's statuses reached only its owner.
- * A session already running never moves into an open circle by itself
- * (review M2): it stays private, and `notes` gets one line saying why.
+ * The session's roster, made on first use, and kept within its project ceiling (projects.ts):
+ * one nobody set by hand follows its projects' policies (private until the person shares the
+ * project); one set by hand is cut down to the ceiling when the ceiling narrows (a session that
+ * worked in a private project stays private until it ends). The person's own session, and one
+ * no project is bound to yet, have no ceiling: their roster is private until set by hand.
  */
 export async function getSession(app: App, sid: string, notes?: string[]): Promise<SessionDoc> {
-  const want = await defaultRoster(app);
-  let held = false;
-  let joinHeld = false;
-  const byJoin = app.self?.defaultFromJoin;
-  const doc = await writeRoster(app, sid, (have) => {
-    if (!have) return { vis: want.vis, ...(want.circle ? { circle: want.circle } : {}), parts: [], auto: true };
-    if (!isAutoRoster(have) || (have.vis === want.vis && have.circle === want.circle)) return undefined;
-    // The default came from a code join: a session that was already running stays as it was.
-    if (want.vis === "circle" && byJoin !== undefined && want.circle === byJoin) {
-      joinHeld = true;
-      return undefined;
-    }
-    if (want.vis === "circle" && want.open) {
-      held = true;
-      return have.vis === "private" && have.circle === undefined ? undefined : { vis: "private", parts: have.parts, auto: true };
-    }
-    return { vis: want.vis, ...(want.circle ? { circle: want.circle } : {}), parts: have.parts, auto: true };
-  });
-  if (held) notes?.push(`session ${sid} ${OPEN_CIRCLE_NO_FOLLOW}`);
-  if (joinHeld) notes?.push(`session ${sid} ${CODE_JOIN_NO_FOLLOW}`);
-  return doc;
+  void notes;
+  const ctx = await rosterCtx(app, sid);
+  return writeRoster(
+    app,
+    sid,
+    (have) => {
+      if (ctx.ceiling.kind === "none") return have ? undefined : { vis: "private", parts: [], auto: true };
+      const spec = !have || isAutoRoster(have) ? ctx.auto : clip({ vis: have.vis, ...(have.circle ? { circle: have.circle } : {}), parts: have.parts, auto: false }, ctx);
+      return have && sameRoster(have, spec) ? undefined : spec;
+    },
+    ctx.auto,
+  );
 }
 
 export interface RosterView {
@@ -285,6 +332,12 @@ export async function roster(
   const cur = await getSession(app, sid);
   const change = opts.circle !== undefined || opts.private || (opts.add?.length ?? 0) > 0 || (opts.remove?.length ?? 0) > 0;
   if (!change) return rosterView(app, cur);
+  // A change (even a narrowing one) only from the session's front end once one registered it, and
+  // never from an agent's own shell (projects.ts bindSession, N2).
+  if (!app.front) {
+    if (agentContext(app.env)) throw new CliError("refused", `session ${sid}: inside an agent's session only its front end changes who sees a session`);
+    if ((await sessionBinding(app, sid))?.registered) throw new CliError("refused", `session ${sid} belongs to a front end of yours (the Claude mod or the Codex bridge): only it changes who sees that session`);
+  }
   if (opts.circle !== undefined && opts.private) throw new CliError("usage", "--circle and --private are exclusive");
   let vis = cur.vis;
   let circle = cur.circle;
@@ -305,16 +358,36 @@ export async function roster(
     if (u !== app.userId) add.push(u);
   }
   const remove = await Promise.all((opts.remove ?? []).map((r) => app.resolveUser(r)));
+  // Never wider than the session's projects allow (projects.ts): sharing beyond them is the
+  // project's policy, which only the person changes (`p2p project share`).
+  const ctx = await rosterCtx(app, sid);
+  if (ctx.ceiling.kind !== "none" && ctx.audience) {
+    const names = Object.values((await sessionBinding(app, sid))?.projects ?? {}).map((p) => p.name);
+    const ceiling = ctx.ceiling;
+    const deny = (what: string): never => {
+      const remedy = ceiling.kind === "private" ? privateRemedy(ceiling.causes, ceiling.blocking?.length ? ceiling.blocking : names) : shareHint(names);
+      throw new CliError("not_shared", `session ${sid} works in ${names.join(", ")}, which ${ceiling.kind === "private" ? `is private (${ceiling.why}), so it isn't shared` : "isn't shared"} ${what}: ${remedy}`, {
+        project: { names, policy: ceiling.kind, ...(ceiling.kind === "private" ? { causes: ceiling.causes } : {}) },
+      });
+    };
+    if (opts.circle !== undefined && circle !== undefined && (ceiling.kind !== "shared" || !ceiling.circles.includes(circle))) deny(`with circle ${circle}`);
+    for (const u of add) if (!ctx.audience.has(u)) deny(`with ${await app.addressOf(u)}`);
+  }
   // Applied to the doc as stored when the lock is held, not as read above (review M1).
-  // Set explicitly: it no longer follows the default circle.
-  const next = await writeRoster(app, sid, (have) => {
-    const parts = new Set(have?.parts ?? []);
-    for (const u of add) parts.add(u);
-    for (const u of remove) parts.delete(u);
-    const v = opts.private ? "private" : opts.circle !== undefined ? "circle" : (have?.vis ?? vis);
-    const c = opts.private ? undefined : opts.circle !== undefined ? circle : have?.circle;
-    return { vis: v, ...(c ? { circle: c } : {}), parts: [...parts], auto: false };
-  });
+  // Set explicitly: it no longer follows the project.
+  const next = await writeRoster(
+    app,
+    sid,
+    (have) => {
+      const parts = new Set(have?.parts ?? []);
+      for (const u of add) parts.add(u);
+      for (const u of remove) parts.delete(u);
+      const v = opts.private ? "private" : opts.circle !== undefined ? "circle" : (have?.vis ?? vis);
+      const c = opts.private ? undefined : opts.circle !== undefined ? circle : have?.circle;
+      return clip({ vis: v, ...(c ? { circle: c } : {}), parts: [...parts], auto: false }, ctx);
+    },
+    ctx.auto,
+  );
   const v = await rosterView(app, next);
   if (v.openCircle) {
     app.warn("this session is shared with an open circle: anyone the owner admits can see it");
@@ -338,7 +411,10 @@ export async function sessionAudience(app: App, sid: string): Promise<{ vis: "ci
   const c = sess.vis === "circle" && sess.circle ? await loadCircle(app.store, sess.circle).catch(() => undefined) : undefined;
   // A circle that can't be loaded: who it reaches is unknown (an extension then fails closed).
   if (sess.vis === "circle" && sess.circle && !c) return undefined;
-  const members = (await rosterAudience(app, sess).catch(() => [] as string[])).filter((u) => u !== app.userId);
+  let members = (await rosterAudience(app, sess).catch(() => [] as string[])).filter((u) => u !== app.userId);
+  // The stored roster may predate a narrower ceiling (no status since): never wider than the ceiling now.
+  const cap = await ceilingAudience(app, await sessionCeiling(app, sid));
+  if (cap) members = members.filter((u) => cap.has(u));
   return { vis: sess.vis, ...(sess.circle ? { circle: sess.circle } : {}), ...(c && circlePolicy(c.chain.head) === "open" ? { open: true as const } : {}), people: members.length, members };
 }
 
@@ -378,6 +454,18 @@ export interface StatusOpts {
   /** Whether this status carries `caps` (and `agents`) at all (statusCapsEnabled); on by default. */
   emitCaps?: boolean;
   /**
+   * Directories the session works in besides its working directory (P2P_WORKDIR, else the
+   * process's): a folder it moved to, files it touched elsewhere. Each binds the session to that
+   * project for the rest of its life (projects.ts), which can only narrow who sees it.
+   */
+  projectDirs?: string[];
+  /**
+   * The front end dropped folders past its cap, or couldn't resolve a path (`--project-dirs-over`):
+   * private. A list says why (projects.ts OverWhy: `--project-dirs-over=unresolved,folders`); `true`
+   * is an older front end's bare flag.
+   */
+  projectDirsOver?: boolean | string[];
+  /**
    * The session's subagents (`--agents-json`), as the caller has them: entries
    * are normalized (sanitized, capped, ordered, trimmed), never trusted as is.
    */
@@ -392,6 +480,10 @@ export interface StatusResult {
   failed: { userId: string; address: string; error: string }[];
   /** What was left out rather than failing the post (review L3): caller caps that were off, invalid or over the limit. */
   warnings?: string[];
+  /** The projects this session works in and what they allow (projects.ts). */
+  project?: SessionProjectView;
+  /** The folders it was given are bound for good (a front end may stop passing them). */
+  bound?: true;
 }
 
 /**
@@ -598,7 +690,13 @@ export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (it
 
 export async function sendStatus(app: App, o: StatusOpts): Promise<StatusResult> {
   const sid = checkSid(o.session);
+  // The folders of the files it says it changes are folders it works in too (a nested repository,
+  // a path through a symlink): each binds its project.
+  const work = sessionWorkdir(app.env);
+  const fileDirs = (o.files ?? []).filter((f) => typeof f === "string").map((f) => dirname(resolvePath(work, f)));
+  await bindFromEnv(app, sid, [...(o.projectDirs ?? []), ...fileDirs], { ...(o.projectDirsOver !== undefined && o.projectDirsOver !== false ? { over: overOf(o.projectDirsOver) } : {}) });
   const prev = (await app.state.get("peers"))?.[sessKey(app.userId, sid)];
+  const before = (await app.state.get("sessions"))?.[sid];
   const warnings: string[] = [];
   // The loaded extensions' state kinds are advertised as `<kind>.v1` (after the caller's own caps).
   // receipts.v1 is the caller's to claim (it reports the outcomes), and this user's to turn off.
@@ -610,6 +708,21 @@ export async function sendStatus(app: App, o: StatusOpts): Promise<StatusResult>
   await app.connectAndDrain();
   const sess = await noteOpenCircle(app, await getSession(app, sid, warnings), warnings);
   const audience = await rosterAudience(app, sess);
+  // Narrowed since the last status: whoever could see it and no longer can gets one blank,
+  // private status under the roster they hold, so its last real one doesn't linger in their list.
+  if (before && before.jws !== sess.jws) {
+    // Never silently: whoever didn't get the blank status still lists the last real one until it expires.
+    for (const miss of await retract(app, sid, before, audience)) {
+      warnings.push(`the blank private status didn't reach ${miss.address} (${miss.error}): they still see its last status until it is no longer live`);
+    }
+  }
+  if (audience.length === 0) {
+    // Nobody but this user's own devices sees it: no summary goes out (the front end skips making one).
+    delete status.summary;
+    delete status.summaryAt;
+    const notice = await defaultCircleNotice(app, sid);
+    if (notice) warnings.push(notice);
+  }
   const peers = (await app.state.get("peers")) ?? {};
   const lite = statusWithoutAgents(status);
   const delivered: StatusResult["delivered"] = [];
@@ -637,7 +750,30 @@ export async function sendStatus(app: App, o: StatusOpts): Promise<StatusResult>
   // This device keeps the full status: its own `ls` and ExtContext.ownStatus see the agents.
   const rec: PeerStatusRec = { own: app.userId, sid, did: app.did, ts: Date.now(), status, self: true };
   await app.state.update("peers", (cur = {}) => ({ next: { ...cur, [sessKey(app.userId, sid)]: rec }, result: undefined }));
-  return { status, roster: await rosterView(app, sess), delivered, failed, ...(warnings.length > 0 ? { warnings } : {}) };
+  // Another session here asked to hear when this one next goes idle (`send --notify-when-idle` to a
+  // session on this device): its statuses never come back here as envelopes, so it is noticed here.
+  if (status.state === "idle" && prev?.status.state === "busy") await localIdle(app, sid, rec.ts);
+  // `bound`: the folders the front end passed are bound for good (it can stop sending them).
+  return { status, roster: await rosterView(app, sess), delivered, failed, ...(warnings.length > 0 ? { warnings } : {}), project: await sessionProjectView(app, sid), bound: true };
+}
+
+/**
+ * The blank status a narrowed session leaves with those it no longer reaches (under their roster).
+ * Returns whom it didn't reach (an error, or no relay took it), for the caller to say so.
+ */
+async function retract(app: App, sid: string, before: SessionDoc, now: readonly string[]): Promise<{ userId: string; address: string; error: string }[]> {
+  const gone = (await rosterAudience(app, before)).filter((u) => !now.includes(u));
+  const out = await mapLimit(gone, STATUS_FANOUT, async (u) => {
+    let error: string | undefined;
+    try {
+      const d = await app.deliver(u, "status", { own: app.userId, sid }, { status: { state: "idle", label: "private" }, roster: before.jws });
+      if (d.relays.length === 0) error = `delivered via 0 relays${d.errors?.length ? ` (${[...new Set(d.errors.map((e) => e.code))].join(", ")})` : ""}`;
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    return error === undefined ? undefined : { userId: u, address: await app.addressOf(u).catch(() => u), error };
+  });
+  return out.filter((x): x is { userId: string; address: string; error: string } => x !== undefined);
 }
 
 // ---------------------------------------------------------------------------
@@ -739,6 +875,21 @@ export interface SendOpts {
   to: string;
   text: string;
   notifyWhenIdle?: boolean;
+  /** Directories the sending session works in besides its working directory (see StatusOpts.projectDirs). */
+  projectDirs?: string[];
+  /** See StatusOpts.projectDirsOver. */
+  projectDirsOver?: boolean | string[];
+  /**
+   * The person at their own terminal (`p2p send` typed with no --from-session, `p2p tui`): their
+   * session is theirs, never bound to a project. Set only by those two paths, never from a flag.
+   */
+  person?: boolean;
+  /**
+   * Set by sendMessage to whether a copy of this message may have reached a relay: true from the
+   * moment one is about to go out, and after delivery whether one did or was written to a relay
+   * whose answer never came. sendSharing undoes its share only while it is false.
+   */
+  wire?: { maybe: boolean };
 }
 
 export interface SendResult {
@@ -765,13 +916,21 @@ export interface SendResult {
    */
   receipts?: "requested" | "unsupported";
   receiptId?: string;
+  /** The folders it was given are bound for good (see StatusResult.bound). */
+  bound?: true;
 }
 
 /** `user`, `user [ref]`, `user/ref` or `user/sid`. */
 export function parseTarget(to: string): { user: string; pick?: string } {
   const s = to.trim();
-  const br = /^(.*?)\s*\[([0-9a-f]{6})\]$/.exec(s);
-  if (br) return { user: br[1].trim(), pick: br[2] };
+  // `user [ref]`, scanned from the end (a backtracking regex here was quadratic on long whitespace runs).
+  const n = s.length;
+  if (n >= 8 && s[n - 1] === "]" && s[n - 8] === "[") {
+    const ref = s.slice(n - 7, n - 1);
+    const user = s.slice(0, n - 8).trimEnd();
+    // As /^(.*?)\s*\[([0-9a-f]{6})\]$/ did: `.` never spans a line break.
+    if (/^[0-9a-f]{6}$/.test(ref) && !/[\n\r\u2028\u2029]/.test(user)) return { user: user.trim(), pick: ref };
+  }
   // userIds, addresses and petnames never contain "/", so the last one separates a session.
   const i = s.lastIndexOf("/");
   if (i > 0 && i < s.length - 1) return { user: s.slice(0, i), pick: s.slice(i + 1) };
@@ -799,16 +958,27 @@ export const OFFLINE_TARGET_MS = 24 * 3600 * 1000;
 /**
  * Where a message to `toArg` goes: one of their live sessions, or our own
  * session `fromSession` when its roster lets them in (see the header).
+ *
+ * Our own sessions on this device are reached only by name (`<you> [ref]`, `<you>/<sid>`), never
+ * by a bare `--to <you>`, and never `fromSession` itself (`self_send`). The message is sealed to
+ * this device and goes through a relay like one to our other devices, so the receive side applies
+ * the same checks: signature, replay, the receiving session's roster and project bound.
  */
 async function resolveTarget(app: App, fromSession: string, toArg: string): Promise<ResolvedTarget> {
   const { user, pick } = parseTarget(toArg);
   const userId = await app.resolveUser(user);
   if (await app.store.isBlocked(userId)) throw new CliError("blocked", "you blocked that user");
+  // A session never messages itself (a loop with nothing in between): refused, never "not found".
+  if (userId === app.userId && pick !== undefined && (pick === fromSession || pick === sessionRef(app.userId, fromSession))) {
+    throw new CliError("self_send", `that is session ${fromSession} itself: a session can't send to itself`, { delivered: false });
+  }
   const peers = (await app.state.get("peers")) ?? {};
   const now = Date.now();
-  const live = Object.values(peers).filter(
-    (p) => p.own === userId && isLive(p.ts, now) && !(p.own === app.userId && (p.sid === fromSession || p.did === app.did)) && (!pick || p.sid === pick || sessionRef(p.own, p.sid) === pick),
-  );
+  // Our own sessions on this device are candidates only when one is named (`[ref]` or `/sid`): a bare
+  // `--to <you>` still means your other devices' sessions, never every session here at once.
+  const eligible = (p: PeerStatusRec) =>
+    p.own === userId && !(p.own === app.userId && (p.sid === fromSession || (p.did === app.did && pick === undefined))) && (!pick || p.sid === pick || sessionRef(p.own, p.sid) === pick);
+  const live = Object.values(peers).filter((p) => eligible(p) && isLive(p.ts, now));
   let target: { own: string; sid: string; did?: string };
   let offlineSince: number | undefined;
   // Not live now, but seen recently (a dropped connection, a laptop asleep): the same sessions a
@@ -817,13 +987,7 @@ async function resolveTarget(app: App, fromSession: string, toArg: string): Prom
     live.length > 0
       ? []
       : Object.values(peers)
-          .filter(
-            (p) =>
-              p.own === userId &&
-              now - p.ts <= OFFLINE_TARGET_MS &&
-              !(p.own === app.userId && (p.sid === fromSession || p.did === app.did)) &&
-              (!pick || p.sid === pick || sessionRef(p.own, p.sid) === pick),
-          )
+          .filter((p) => eligible(p) && now - p.ts <= OFFLINE_TARGET_MS)
           .sort((a, b) => b.ts - a.ts);
   if (live.length === 1) target = { own: userId, sid: live[0].sid, did: live[0].did };
   else if (live.length === 0 && recent.length === 1) {
@@ -860,8 +1024,61 @@ async function resolveTarget(app: App, fromSession: string, toArg: string): Prom
 }
 
 /** The roster JWS that rides with a message into (own, sid). */
-async function rosterFor(app: App, target: { own: string; sid: string }): Promise<string | undefined> {
-  return target.own === app.userId ? (await getSession(app, target.sid)).jws : (await app.store.getRoster(target.own, target.sid))?.jws;
+async function rosterFor(app: App, target: { own: string; sid: string; did?: string }): Promise<string | undefined> {
+  // One of ours on another device: its roster as held (that device signs it, never this one).
+  const here = target.own === app.userId && (target.did === undefined || target.did === app.did);
+  return here ? (await getSession(app, target.sid)).jws : (await app.store.getRoster(target.own, target.sid))?.jws;
+}
+
+/** How long a same-device send's record (Docs.localSends) is kept: as long as a relay keeps the envelope. */
+export const LOCAL_SEND_TTL_MS = 7 * 86_400_000 + 600_000;
+/** At most this many same-device send records; the oldest go first. */
+export const LOCAL_SENDS_MAX = 4096;
+
+/**
+ * For a message to another session on this device: before the copy goes out, this device notes which
+ * session sent it and whether the person did (Docs.localSends). Local only: nothing changes on the
+ * wire, and the receive side (this same device) reads it by the envelope's (sid, seq).
+ */
+function localSend(app: App, target: { own: string; sid: string; did?: string }, fromSession: string, person: boolean): { beforeSend?: (copies: { did: string; seq: number }[]) => Promise<void> } {
+  if (target.own !== app.userId || target.did !== app.did) return {};
+  const via: LocalSend["via"] = person || fromSession === PERSON_SESSION ? "person" : "agent";
+  return {
+    beforeSend: async (copies) => {
+      const now = Date.now();
+      await app.state.update("localSends", (cur = {}) => {
+        const kept = Object.entries(cur).filter(([, v]) => now - v.at < LOCAL_SEND_TTL_MS);
+        for (const c of copies) if (c.did === app.did) kept.push([`${target.sid}|${c.seq}`, { from: fromSession, via, at: now }]);
+        return { next: Object.fromEntries(kept.sort((a, b) => a[1].at - b[1].at).slice(-LOCAL_SENDS_MAX)), result: undefined };
+      });
+    },
+  };
+}
+
+/**
+ * What an own-session message's event says about where it came from (sessions on this device only):
+ * `via` "person" for the person's own terminal session, else "agent" (also for every other device
+ * of yours, which this device can't tell apart: fail closed); `fromRef` names the sending session
+ * here. Whether `p2p own-agents` lets it through is never stamped here: the front end asks at
+ * delivery time (`p2p own-agents check <did>`).
+ */
+async function ownOrigin(app: App, e: { fdid: string; sid: string; seq: number }): Promise<Record<string, unknown>> {
+  const local = e.fdid === app.did ? (await app.state.get("localSends"))?.[`${e.sid}|${e.seq}`] : undefined;
+  return { via: local?.via ?? "agent", ...(local ? { fromRef: sessionRef(app.userId, local.from) } : {}) };
+}
+
+/** How long after a bounded session's text reached `tui` a send from there to someone else is warned about. */
+export const TUI_TAINT_MS = 24 * 3600 * 1000;
+
+/**
+ * A warning (never a refusal) for the person sending from their own session `tui` to someone else
+ * after a message from a bounded session of theirs reached it: they may be passing its text on.
+ */
+export async function tuiTaintNote(app: App, toUserId: string, now = Date.now()): Promise<string | undefined> {
+  if (toUserId === app.userId) return undefined;
+  const t = await app.state.get("tuiTaint");
+  if (!t || now - t.at > TUI_TAINT_MS) return undefined;
+  return `a ${t.bound === "private" ? "private" : "project-bounded"} session of yours sent text to this terminal session lately: check you aren't passing it on`;
 }
 
 /**
@@ -873,25 +1090,45 @@ async function rosterFor(app: App, target: { own: string; sid: string }): Promis
 export async function sendSharing(app: App, o: SendOpts): Promise<{ result: SendResult; shared?: { userId: string; address: string } }> {
   const sid = checkSid(o.fromSession, "--from-session");
   const uid = await app.resolveUser(o.to.replace(/\s*\[[^\]]*\]\s*$/, "").replace(/\/[^/]*$/, ""));
-  let added = false;
-  if (uid !== app.userId && !(await rosterAudience(app, await getSession(app, sid))).includes(uid)) {
-    await roster(app, sid, { add: [uid] });
-    added = true;
+  let added: { ver: number; had: SessionDoc } | undefined;
+  if (uid !== app.userId) {
+    const had = await getSession(app, sid);
+    if (!(await rosterAudience(app, had)).includes(uid)) added = { ver: (await roster(app, sid, { add: [uid] })).ver, had };
   }
+  const wire = { maybe: false };
   try {
-    const result = await sendMessage(app, o);
+    const result = await sendMessage(app, { ...o, person: true, wire });
     return added ? { result, shared: { userId: uid, address: await app.addressOf(uid) } } : { result };
   } catch (e) {
-    // Nothing was sent: the session goes back to whom it was shared with before.
-    if (added) await roster(app, sid, { remove: [uid] }).catch(() => undefined);
+    // Undone only when nothing can have gone out (issue #3): a send cut off by the command deadline
+    // (`outcome_unknown`), or one a relay may have stored without answering, may have reached them,
+    // and their reply must still land here.
+    if (added && !wire.maybe) await unshare(app, sid, uid, added).catch(() => undefined);
     throw e;
   }
+}
+
+/**
+ * Takes back the share sendSharing made for a send that never went out: only while the roster is
+ * still exactly the version that share wrote (issue #3). Anything since (another send's share, the
+ * person's own `session roster`, a status following the project) stands as it is. Back to whom it
+ * was shared with before, `uid` included if they were on it already, and following the default
+ * again if it did.
+ */
+async function unshare(app: App, sid: string, uid: string, added: { ver: number; had: SessionDoc }): Promise<void> {
+  await writeRoster(app, sid, (have) => {
+    if (!have || have.ver !== added.ver) return undefined;
+    const parts = added.had.parts.includes(uid) ? have.parts : have.parts.filter((u) => u !== uid);
+    return { vis: have.vis, ...(have.circle ? { circle: have.circle } : {}), parts, ...(added.had.auto !== undefined ? { auto: added.had.auto } : {}) };
+  });
 }
 
 export async function sendMessage(app: App, o: SendOpts): Promise<SendResult> {
   const fromSession = checkSid(o.fromSession, "--from-session");
   if (Buffer.byteLength(o.text, "utf8") > MAX_TEXT_BYTES) throw new CliError("too_large", `message text is at most ${MAX_TEXT_BYTES} bytes`);
   if (o.text === "" && !o.notifyWhenIdle) throw new CliError("usage", "nothing to send (give text, or --notify-when-idle)");
+  // Bound before anything is read or sent: the project ceiling decides who this may reach.
+  await bindFromEnv(app, fromSession, o.projectDirs ?? [], { person: o.person === true, ...(o.projectDirsOver !== undefined && o.projectDirsOver !== false ? { over: overOf(o.projectDirsOver) } : {}) });
   // This device can't reach any of its relays: the message can still be sealed and kept in the
   // outbox (outbox.ts) for `watch` to send once it can.
   let offline = false;
@@ -900,26 +1137,57 @@ export async function sendMessage(app: App, o: SendOpts): Promise<SendResult> {
     else throw e;
   });
   const { userId, target, to, offlineSince } = await resolveTarget(app, fromSession, o.to);
+  // The exfiltration barrier (projects.ts): nothing from this session to anyone its projects don't share.
+  if (o.text !== "") await assertMayReach(app, fromSession, userId, { person: o.person === true, address: to.address });
   let d: Delivery | undefined;
   let outboxed: { expiresAt: number } | undefined;
   // Receipts only from a session whose live status says it sends them: an older client rejects the
   // whole message for `rcpt` (§4.3). Not when this device can't reach a relay either: the sealed copy
   // may wait in the outbox for days, long past the status that advertised it (pre-release review R2).
   const rcpt = o.text !== "" && !offline && offlineSince === undefined && (await asksReceipts(app, target.own, target.sid)) ? newReceiptId() : undefined;
+  // Whether a copy that may reach them still asks (below: copies kept for later are sealed without it).
+  let receiptAsked = rcpt !== undefined;
   if (o.text !== "") {
     // Anything this device couldn't send earlier goes first (order, and it may be the same peer).
     if (!offline) await flushOutbox(app).catch(() => undefined);
     const rosterJws = await rosterFor(app, target);
-    const plaintext = { text: o.text, ...(rcpt ? { rcpt } : {}), ...(rosterJws ? { roster: rosterJws } : {}) };
+    const plaintext = { text: o.text, ...(rcpt ? { rcpt } : {}), ...(rosterJws ? { roster: rosterJws } : {}), ...(o.person ? {} : await ownBound(app, fromSession, target, userId)) };
     if (rcpt) await rememberWanted(app, rcpt, { to: userId, own: target.own, ref: to.ref, fromSession });
-    d = await app.deliver(userId, "msg", target, plaintext, userId === app.userId && target.did ? { onlyDevices: [target.did] } : {});
+    const local: { onlyDevices?: string[]; beforeSend?: (copies: { did: string; seq: number }[]) => Promise<void> } =
+      userId === app.userId && target.did ? { onlyDevices: [target.did], ...localSend(app, target, fromSession, o.person === true) } : {};
+    d = await app.deliver(userId, "msg", target, plaintext, {
+      ...local,
+      beforeSend: async (copies) => {
+        // From here a copy may go out (sendSharing's undo reads this).
+        if (o.wire) o.wire.maybe = true;
+        await local.beforeSend?.(copies);
+      },
+    });
     const unsent = d.unsent ?? [];
+    // The devices whose copy went out on a connection whose answer never came (it may be stored).
+    const written = new Set((d.errors ?? []).filter((e) => e.written).map((e) => e.did));
+    if (o.wire) o.wire.maybe = d.relays.length > 0 || written.size > 0;
     if (d.relays.length === 0 && !retryable(unsent)) {
       throw new CliError("undelivered", `delivered via 0 relays${d.errors?.length ? ` (${[...new Set(d.errors.map((e) => e.code))].join(", ")})` : ""}`, { delivered: false, to });
     }
     // Copies no relay took, for reasons a retry gets past: kept, sealed, for watch to send. When
     // other copies did go out the message is delivered already; these reach the other devices.
-    const later = d.relays.length === 0 ? unsent : unsent.filter((u) => u.codes.every((c) => OUTBOX_RETRYABLE.has(c)));
+    let later = d.relays.length === 0 ? unsent : unsent.filter((u) => u.codes.every((c) => OUTBOX_RETRYABLE.has(c)));
+    // A copy kept for later never asks for a receipt (issue #3, §4.3): it may go out days from now,
+    // after the recipient's client downgraded, and a client without receipts.v1 rejects the whole
+    // message for `rcpt`. Sealed again without it, unless it went out on a connection already (a
+    // relay may hold it: a second envelope could deliver the message twice; the outbox resends those
+    // same bytes, which the recipient's replay window drops).
+    if (rcpt && later.length > 0) {
+      const fresh = later.filter((u) => !written.has(u.did));
+      if (fresh.length > 0) {
+        const { rcpt: _asked, ...plain } = plaintext;
+        void _asked;
+        const resealed = await app.seal(userId, "msg", target, plain, { onlyDevices: fresh.map((u) => u.did), ...(local.beforeSend ? { beforeSend: local.beforeSend } : {}) });
+        later = [...later.filter((u) => written.has(u.did)), ...resealed.map((c) => ({ ...c, codes: [] as string[] }))];
+      }
+      receiptAsked = d.relays.length > 0 || later.some((u) => written.has(u.did));
+    }
     if (later.length > 0) outboxed = await enqueue(app, later, { kind: "msg", dest: to, fromSession });
   }
   if (target.own !== app.userId) {
@@ -936,7 +1204,10 @@ export async function sendMessage(app: App, o: SendOpts): Promise<SendResult> {
       : d && offlineSince !== undefined
         ? { queued: true as const, state: "offline" as const, lastSeen: offlineSince, expiresAt: Date.now() + OUTBOX_TTL_MS }
         : {};
+  // Message history (history.ts): what this session sent, kept on this device only.
+  if (d) await recordSent(app, { fromSession, to, text: o.text, state: "state" in queued ? queued.state : "sent" });
   return {
+    ...(o.person ? {} : { bound: true as const }),
     // Accepted by a relay (it stores ciphertext for its session for 7 days), or not yet.
     delivered: d !== undefined && relays > 0,
     to,
@@ -945,7 +1216,7 @@ export async function sendMessage(app: App, o: SendOpts): Promise<SendResult> {
     ...(d ? { messageId: `m${Date.now().toString(36)}` } : {}),
     ...(o.notifyWhenIdle ? { notifyWhenIdle: true } : {}),
     ...queued,
-    ...(d ? (rcpt ? { receipts: "requested" as const, receiptId: rcpt } : { receipts: "unsupported" as const }) : {}),
+    ...(d ? (rcpt && receiptAsked ? { receipts: "requested" as const, receiptId: rcpt } : { receipts: "unsupported" as const }) : {}),
   };
 }
 
@@ -959,6 +1230,8 @@ export interface SendExtOpts {
   v: number;
   body: unknown;
   fallback: string;
+  /** Directories the sending session works in besides its working directory (see StatusOpts.projectDirs). */
+  projectDirs?: string[];
 }
 
 /**
@@ -977,18 +1250,22 @@ export async function sendExtension(app: App, o: SendExtOpts): Promise<ExtSendRe
   const ext = { v: o.v, body: o.body };
   const bytes = Buffer.byteLength(JSON.stringify(ext) ?? "", "utf8");
   if (bytes > MAX_EXT_PLAINTEXT_BYTES) throw new CliError("too_large", `the extension body is ${bytes} bytes; at most ${MAX_EXT_PLAINTEXT_BYTES}`);
+  await bindFromEnv(app, fromSession, o.projectDirs ?? []);
   await app.connectAndDrain();
   const { userId, target, to } = await resolveTarget(app, fromSession, o.to);
+  await assertMayReach(app, fromSession, userId, { address: to.address });
   const rosterJws = await rosterFor(app, target);
-  const plaintext = { ext, fallback: o.fallback, ...(rosterJws ? { roster: rosterJws } : {}) };
-  const d = await app.deliver(userId, o.kind as ExtensionKind, target, plaintext, userId === app.userId && target.did ? { onlyDevices: [target.did] } : {});
+  const plaintext = { ext, fallback: o.fallback, ...(rosterJws ? { roster: rosterJws } : {}), ...(await ownBound(app, fromSession, target, userId)) };
+  const d = await app.deliver(userId, o.kind as ExtensionKind, target, plaintext, userId === app.userId && target.did ? { onlyDevices: [target.did], ...localSend(app, target, fromSession, false) } : {});
   if (d.relays.length === 0) {
     throw new CliError("undelivered", `delivered via 0 relays${d.errors?.length ? ` (${[...new Set(d.errors.map((e) => e.code))].join(", ")})` : ""}`, { delivered: false, to });
   }
   if (target.own !== app.userId) {
     await app.state.update("spoke", (cur = {}) => ({ next: { ...cur, [sessKey(target.own, target.sid)]: fromSession }, result: undefined }));
   }
-  return { delivered: true, to, relays: d.relays.length, devices: d.devices, kind: o.kind, bytes };
+  // Message history: an extension kind as its one-line fallback, never its body.
+  await recordSent(app, { fromSession, to, text: o.fallback, ext: o.kind });
+  return { delivered: true, to, relays: d.relays.length, devices: d.devices, kind: o.kind, bytes, bound: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,16 +1277,36 @@ export async function onSessionEnvelope(app: App, env: string, r: AcceptedMessag
   const from = await fromOf(app, r);
   const ref = sessionRef(e.own, e.sid);
   const spoke = (await app.state.get("spoke")) ?? {};
-  const toSession = e.own === app.userId ? e.sid : spoke[sessKey(e.own, e.sid)];
+  let toSession: string | undefined = e.own === app.userId ? e.sid : spoke[sessKey(e.own, e.sid)];
+  const pt = r.plaintext;
+  // A reply into a session of ours that spoke to theirs: only while that session may still reach
+  // the sender (projects.ts). Otherwise it is a message to this user, routed by `routable` below.
+  const carries = pt.kind === "msg" || ("ext" in pt && !isStateEnvelope(app.extensions, pt));
+  if (carries && toSession !== undefined && e.own !== app.userId && !from.self && !(await mayReach(app, toSession, e.from))) toSession = undefined;
+  // Into a session of ours from someone its projects don't reach: dropped here, whatever roster came
+  // with it (one signed by another device of ours, an older client's, can't widen this one's).
+  if (carries && e.own === app.userId && !from.self && !(await mayReach(app, e.sid, e.from))) return [];
+  // From another session of ours: whatever bounded it now bounds the session it went into.
+  const bound = (pt as { bound?: ProjectBound }).bound;
+  if (carries && from.self && bound !== undefined && toSession !== undefined && toSession !== PERSON_SESSION) {
+    await bindSession(app, toSession, [], { constraint: bound, inbound: true });
+  }
+  // The person's own session is never bound: it only remembers that a bounded session's text reached it,
+  // so `p2p tui` can warn before the person passes it on.
+  if (carries && from.self && bound !== undefined && toSession === PERSON_SESSION) {
+    await app.state.update("tuiTaint", () => ({ next: { at: Date.now(), bound: bound === "private" ? ("private" as const) : ("shared" as const) }, result: undefined }));
+  }
+  const origin = carries && from.self ? await ownOrigin(app, e) : {};
   const sess = { own: e.own, sid: e.sid, ref, rule: r.rule, ...(r.viewerRule ? { viewerRule: r.viewerRule } : {}) };
   const extra = { own: e.own, sid: e.sid, ...(toSession ? { toSession } : {}) };
-  const pt = r.plaintext;
+  // Named for no session of ours: which local sessions may hold it (watch shows it only to those).
+  const routable = carries && toSession === undefined && !from.self ? { routable: await routableSessions(app, e.from) } : {};
   switch (pt.kind) {
     case "msg": {
       // §4.3 "Delivery receipts": the sender asked. Remembered for `p2p receipt` (receipts.ts), which
       // decides what goes back; the event says only that one may (`receipt: true`), never the id.
       const asks = typeof pt.rcpt === "string" && receiptsEnabled(app.env, app.home);
-      const main = makeEvent(env, "p2p.message", e.ts, { from, ...sess, text: pt.text, ...(asks ? { receipt: true } : {}) }, extra);
+      const main = makeEvent(env, "p2p.message", e.ts, { from, ...sess, ...origin, text: pt.text, ...(asks ? { receipt: true } : {}), ...routable }, extra);
       const out = [main];
       if (asks) await rememberAsked(app, main.id, { id: pt.rcpt!, from: e.from, did: e.fdid, ...(toSession !== undefined ? { toSession } : {}) });
       // For a session of this device that has ended (its watch stopped: /exit, or replaced after
@@ -1018,7 +1315,10 @@ export async function onSessionEnvelope(app: App, env: string, r: AcceptedMessag
       // back. Same sender, same text, same hold and screen rules; if the session does resume, it
       // still gets the message itself (and this copy isn't shown there).
       if (toSession !== undefined && sessionEnded(app, toSession)) {
-        const copy = makeEvent(env, "p2p.message", e.ts, { from, ...sess, text: pt.text, unclaimedFor: toSession, ...(asks ? { receipt: true } : {}) }, {}, "unclaimed");
+        // From another session of ours with a bound: only sessions already within it may hold it, and the
+        // one that does takes the bound on (the front end binds it on Deliver: `bound` rides with it).
+        const held = from.self ? (bound !== undefined ? { routable: await sessionsWithin(app, bound), bound } : {}) : { routable: await routableSessions(app, e.from) };
+        const copy = makeEvent(env, "p2p.message", e.ts, { from, ...sess, ...origin, text: pt.text, unclaimedFor: toSession, ...(asks ? { receipt: true } : {}), ...held }, {}, "unclaimed");
         out.push(copy);
         if (asks) await rememberAsked(app, copy.id, { id: pt.rcpt!, from: e.from, did: e.fdid, unclaimedFor: toSession });
       }
@@ -1069,7 +1369,7 @@ export async function onSessionEnvelope(app: App, env: string, r: AcceptedMessag
           from: { userId: from.userId, address: from.address, self: from.self },
           session: { own: e.own, sid: e.sid, ref },
         });
-        const data: Record<string, unknown> = { from, ...sess, ext: pt.kind, fallback };
+        const data: Record<string, unknown> = { from, ...sess, ...origin, ext: pt.kind, fallback, ...routable };
         if (r.rendered) data.rendered = r.rendered;
         if (r.extError) data.extError = r.extError;
         // Underscore fields stay in the local log for user-initiated actions; `watch` never prints them.
@@ -1079,6 +1379,126 @@ export async function onSessionEnvelope(app: App, env: string, r: AcceptedMessag
       return [];
     }
   }
+}
+
+/**
+ * Binds `sid` to the folders its front end reports (projects.ts sessionDirs: P2P_WORKDIR,
+ * P2P_PROJECT_DIRS, past its cap private) and any more the caller names.
+ */
+export async function bindFromEnv(app: App, sid: string, extra: readonly string[] = [], o: { person?: boolean; over?: OverWhy[] } = {}): Promise<void> {
+  const { dirs, why } = sessionDirs(app.env);
+  // Past the cap in folders named on the command line too: private, never the first N.
+  const over = new Set<OverWhy>([...why, ...(o.over ?? [])]);
+  if (extra.length > MAX_SESSION_DIRS) over.add("folders");
+  // The session's own scratch, as its front end names it: only a front end holding the person token.
+  const scratch = app.front === true ? sessionScratch(app.env[SCRATCH_ENV]) : undefined;
+  await bindSession(app, sid, [...dirs, ...extra.slice(0, MAX_SESSION_DIRS)], { ...(o.person ? { person: true } : {}), ...(over.size > 0 ? { over: [...over] } : {}), ...(scratch ? { scratch } : {}) });
+}
+
+/** A front end's `--project-dirs-over` as reasons: a bare flag (an older front end) is `front`. */
+function overOf(v: boolean | string[]): OverWhy[] {
+  const out = v === true ? ["front" as const] : overWhys(Array.isArray(v) ? v.flatMap((x) => String(x).split(",")) : []);
+  return out.length > 0 ? out : ["front"];
+}
+
+/** Whether a ceiling is within a bound (narrower or equal): private always is. */
+function within(c: Ceiling, b: ProjectBound): boolean {
+  if (c.kind === "private") return true;
+  if (c.kind === "none" || b === "private") return false;
+  return c.circles.every((x) => b.circles.includes(x)) && c.people.every((x) => b.people.includes(x));
+}
+
+/** This device's live sessions already within a bound (and the person's own terminal session): who may hold an own-session message that carries it. */
+export async function sessionsWithin(app: App, b: ProjectBound, now = Date.now()): Promise<string[]> {
+  const peers = (await app.state.get("peers")) ?? {};
+  const out = new Set<string>([PERSON_SESSION]);
+  for (const p of Object.values(peers)) {
+    if (p.own !== app.userId || p.did !== app.did || !isLive(p.ts, now) || out.has(p.sid)) continue;
+    if (within(await sessionCeiling(app, p.sid), b)) out.add(p.sid);
+  }
+  return [...out].sort();
+}
+
+/** `p2p session bound`: a front end binds the session that took an own-session message to that message's bound (sticky). */
+export async function bindBound(app: App, sid: string, bound: unknown): Promise<SessionProjectView> {
+  checkSid(sid, "sid");
+  let b: ProjectBound;
+  try {
+    b = parseBound(bound, "bound");
+  } catch {
+    throw new CliError("usage", 'bound must be "private" or {circles, people}');
+  }
+  await bindSession(app, sid, [], { constraint: b });
+  return sessionProjectView(app, sid);
+}
+
+/**
+ * What a session of ours may reach, for a message to another session of ours (`bound`, cap
+ * projects.v1): undefined when it has no ceiling (the person's own session, one never bound).
+ */
+async function boundOf(app: App, sid: string): Promise<ProjectBound | undefined> {
+  const c = await sessionCeiling(app, sid);
+  if (c.kind === "none") return undefined;
+  return c.kind === "private" ? "private" : { circles: c.circles, people: c.people };
+}
+
+/**
+ * A message from a bounded session to another session of ours carries its bound (laundering
+ * through your own sessions, projects.ts). One on another device whose client can't honour it
+ * (its live status doesn't advertise projects.v1) is refused here; the field is critical, so an
+ * older client that gets one anyway rejects it.
+ */
+async function ownBound(app: App, fromSession: string, target: { own: string; sid: string; did?: string }, userId: string): Promise<Record<string, unknown>> {
+  if (userId !== app.userId || target.own !== app.userId) return {};
+  const bound = await boundOf(app, fromSession);
+  if (bound === undefined) return {};
+  if (target.did && target.did !== app.did) {
+    const rec = (await app.state.get("peers"))?.[sessKey(target.own, target.sid)];
+    const caps = rec ? (displayStatus(rec.status).caps ?? []) : [];
+    if (!caps.includes(CAP_PROJECTS)) {
+      throw new CliError(
+        "not_shared",
+        `session ${fromSession} works in a project with limits, and your session ${target.sid} runs on another device whose client doesn't keep project boundaries: update Peer2Peer there first (docs/compatibility.md)`,
+        { delivered: false },
+      );
+    }
+  }
+  return { bound, crit: ["bound"] };
+}
+
+/** Whether a session of ours may reach `user` (projects.ts): the same rule its sends follow. */
+export async function mayReach(app: App, sid: string, user: string): Promise<boolean> {
+  return assertMayReach(app, sid, user).then(
+    () => true,
+    () => false,
+  );
+}
+
+/**
+ * The local sessions a message for no session may be held in: this device's live sessions whose
+ * projects reach the sender, and the person's own terminal session. Every other session's watch
+ * never shows it (watch.ts eventFor), and the mod picks its holder among these.
+ */
+export async function routableSessions(app: App, sender: string, now = Date.now()): Promise<string[]> {
+  const peers = (await app.state.get("peers")) ?? {};
+  const out = new Set<string>([PERSON_SESSION]);
+  for (const p of Object.values(peers)) {
+    if (p.own !== app.userId || p.did !== app.did || !isLive(p.ts, now) || out.has(p.sid)) continue;
+    if ((await sessionCeiling(app, p.sid)).kind === "none") continue;
+    if (await mayReach(app, p.sid, sender)) out.add(p.sid);
+  }
+  return [...out].sort();
+}
+
+/** `p2p.idle` for the subscriptions of this device's sessions to `sid`, another session on this device. */
+async function localIdle(app: App, sid: string, ts: number): Promise<void> {
+  const subs = await takeSubs(app, app.userId, sid);
+  if (subs.length === 0) return;
+  const from = { userId: app.userId, did: app.did, address: await app.addressOf(app.userId), self: true };
+  const ref = sessionRef(app.userId, sid);
+  await app.state.addEvents(
+    subs.map((s) => ({ id: `p2p.idle:local:${sid}:${s.toSession}:${ts}`, at: ts, kind: "p2p.idle", own: app.userId, sid, toSession: s.toSession, data: { from, own: app.userId, sid, ref, reason: "idle" } })),
+  );
 }
 
 async function takeSubs(app: App, own: string, sid: string): Promise<IdleSub[]> {

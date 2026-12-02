@@ -74,7 +74,7 @@ describe("bounded, announced steps", () => {
   it("the whole command has a deadline that names the step it was on", async () => {
     const setup = user("deadline-setup", { P2P_CONNECT_TIMEOUT_MS: "1000" });
     await setup.ok(["init", "--name", "dl", "--relay", BH, "--yes"]);
-    const u = user("deadline", { P2P_HOME: setup.home, P2P_CONNECT_TIMEOUT_MS: "20000", P2P_COMMAND_TIMEOUT_SEC: "1" });
+    const u = user("deadline", { P2P_HOME: setup.home, P2P_PERSON_TOKEN: setup.personToken, P2P_CONNECT_TIMEOUT_MS: "20000", P2P_COMMAND_TIMEOUT_SEC: "1" });
     const t0 = Date.now();
     const r = await u.run(["invite", "--no-circle"]);
     // 1 s deadline, then at most SETTLE_MS (5 s) for what is in flight to settle.
@@ -176,7 +176,7 @@ describe("unreachable relays (a firewall that drops SYNs, as on a private networ
       relays: [SILENT],
       transport: () => ({ ws: `ws://127.0.0.1:${tcpPort}/v3`, http: `http://127.0.0.1:${tcpPort}/v3` }),
       auth: { cert: "", signingSecretKey: new Uint8Array(32) },
-      timeoutMs: 800,
+      timeoutMs: 3000,
       progress,
     });
     const first = await pool.connect();
@@ -184,7 +184,8 @@ describe("unreachable relays (a firewall that drops SYNs, as on a private networ
     const t0 = Date.now();
     await expect(pool.ensure(SILENT)).rejects.toThrow(/can't reach wss:\/\/silent-dial2\.test\/v3/);
     await expect(fetchTips({ ws: "", http: `http://127.0.0.1:${tcpPort}/v3` }, "p2p:x", 5000, progress)).rejects.toThrow(/can't reach/);
-    expect(Date.now() - t0).toBeLessThan(200);
+    // At once: no new dial (which would wait out its 3 s timeout); wide room for a slow runner below that.
+    expect(Date.now() - t0).toBeLessThan(2000);
     expect(pool.dials.get(SILENT)).toBe(1);
     pool.close();
   }, 30_000);
@@ -272,7 +273,7 @@ describe("review L1: the deadline cancels the work", () => {
     const { app, abort } = deadlineApp(seconds);
     const out: string[] = [];
     const t0 = Date.now();
-    const code = await main(argv, { env: {}, io: { out: (x) => out.push(x), err: () => {} }, ops: ops as never, makeApp: () => app });
+    const code = await main(argv, { env: {}, confirmTty: async () => true, io: { out: (x) => out.push(x), err: () => {} }, ops: ops as never, makeApp: () => app });
     process.exitCode = 0;
     return { code, json: JSON.parse(out.at(-1) ?? "null"), ms: Date.now() - t0, abort };
   }
