@@ -10,6 +10,7 @@ All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ex
 
 ### Features
 
+- **`p2p version` and `p2p version --json` (#19, #31).** The CLI version, the protocol minor it speaks (`protocol 3.1`), the capabilities it advertises (`CLI_CAPS`, as in its statuses) and the Node.js version, for bug reports and comparing clients ([docs/compatibility.md](docs/compatibility.md)). It needs no identity, loads no extension and makes no network call, so it works before `p2p setup`. It changes nothing, so an agent may run it too. `p2p --version` still prints only the package version. Thanks to Sarbajit Sengupta.
 - **The doctor links a failing check to the docs that explain it (#18, #32; thanks to Sarbajit Sengupta).** Under a ✗ or ? check, `p2p doctor` prints `see: <url>` (dimmed, like the fix), and `--json` adds `checks[].docs` with the same link; nothing else in the JSON changes. `/peers doctor` in the Claude Code mod shows it too. The links come from a fixed table of this repository's docs, keyed by the check's id or its family (`relay:`, `shared:`, …), so nothing a peer or a relay sends can become part of one, and the mod shows only links into this repository; checks that no section explains have none. A test checks that every anchor exists and that every check id the doctor emits is either mapped or deliberately left out.
 
 ### Fixes
