@@ -42094,34 +42094,50 @@ async function modVersions(root) {
   }
   return out;
 }
-var CHECK_DOCS = {
-  clock: "docs/faq.md#faq",
+var CHECK_DOCS = Object.freeze({
+  clock: "packages/p2p/README.md#doctor",
   version: "docs/getting-started.md#3-install",
+  "version:": "docs/compatibility.md#seeing-versions",
   identity: "docs/getting-started.md#4-set-up-and-invite",
-  device: "docs/getting-started.md#4-set-up-and-invite",
+  "key-storage": "docs/keychain.md#check-the-result-with-p2p-doctor",
+  device: "packages/p2p/README.md#doctor",
+  "other-devices": "docs/compatibility.md#project-boundaries",
   relays: "docs/getting-started.md#2-get-a-relay",
-  relay: "docs/run-a-relay.md#operations",
-  published: "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  "relay:": "docs/run-a-relay.md#operations",
+  "published:": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
   document: "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
   "their-document": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
   "document-fork": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
-  "document-rotated": "docs/faq.md#faq",
-  "their-rotation": "docs/faq.md#faq",
+  "document-rotated": "packages/p2p/README.md#identity-rotation",
+  "their-rotation": "packages/p2p/README.md#identity-rotation",
+  suspended: "packages/p2p/README.md#identity-rotation",
   friendship: "docs/getting-started.md#4-set-up-and-invite",
   "cap-ours": "docs/getting-started.md#4-set-up-and-invite",
   "cap-theirs": "docs/getting-started.md#4-set-up-and-invite",
   "default-circle": "docs/getting-started.md#7-control-what-you-share",
-  shared: "docs/getting-started.md#7-control-what-you-share",
-  "their-session": "docs/getting-started.md#7-control-what-you-share",
+  shared: "docs/getting-started.md#6-see-each-other",
+  "shared:": "docs/getting-started.md#7-control-what-you-share",
+  "their-session:": "docs/getting-started.md#7-control-what-you-share",
   "their-sessions": "docs/getting-started.md#6-see-each-other",
   publisher: "docs/getting-started.md#6-see-each-other",
   received: "docs/getting-started.md#6-see-each-other",
-  watch: "docs/getting-started.md#6-see-each-other"
-};
+  watch: "docs/getting-started.md#6-see-each-other",
+  "sandbox-claude": "docs/security/threat-model.md#the-hard-barrier-sandbox-your-agents",
+  "sandbox-codex": "docs/security/threat-model.md#the-hard-barrier-sandbox-your-agents",
+  ix: "docs/extensions.md#available-ix-xix-open-source",
+  "ix-extension": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-backend": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-workspace": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory-dropped": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory-last": "docs/extensions.md#available-ix-xix-open-source"
+});
+var DOCS_BASE = "https://github.com/ix-infrastructure/Peer2Peer/blob/main/";
 function doctorDocs(id2) {
-  const family = id2.split(":", 1)[0];
-  const page = Object.hasOwn(CHECK_DOCS, family) ? CHECK_DOCS[family] : void 0;
-  return page ? `https://github.com/ix-infrastructure/Peer2Peer/blob/main/${page}` : void 0;
+  const colon = id2.indexOf(":");
+  const key = colon < 0 ? id2 : `${id2.slice(0, colon)}:`;
+  const page = Object.hasOwn(CHECK_DOCS, key) ? CHECK_DOCS[key] : void 0;
+  return page ? `${DOCS_BASE}${page}` : void 0;
 }
 var Checks = class {
   list = [];
